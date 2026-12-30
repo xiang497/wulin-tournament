@@ -126,6 +126,12 @@ dialog input[type="text"] { margin: 12px 0 9px; background: #fff; }
   .card { break-inside: avoid; }
   .card b { background: white !important; color: black; }
 }
+
+#access-status { margin: -6px 0 11px; overflow-wrap: anywhere; }
+.auth-list { list-style: none; padding: 0; display: grid; gap: 8px; max-height: 240px; overflow: auto; }
+.auth-list li { display: flex; gap: 8px; align-items: center; justify-content: space-between; border-bottom: 1px solid var(--line); padding-bottom: 7px; overflow-wrap: anywhere; }
+.auth-list code { font-size: .78rem; min-width: 0; overflow-wrap: anywhere; }
+.auth-list .btn { flex: none; }
 </style>
 </head>
 <body>
@@ -136,9 +142,14 @@ dialog input[type="text"] { margin: 12px 0 9px; background: #fff; }
       <p class="subtitle">16 人双败淘汰赛 ｜ 普通场 BO3，决赛 BO5 一场定胜负</p>
     </div>
     <div class="local-tools">
-      <button class="btn share" type="button" id="share">分享当前赛程</button>
-      <button class="btn" type="button" id="export">导出进度</button>
-      <button class="btn" type="button" id="import">导入进度</button>
+      <button class="btn share" type="button" id="share">分享实时赛程</button>
+      <button class="btn" type="button" id="login" disabled>裁判 Google 登录</button>
+      <button class="btn" type="button" id="logout" hidden>退出登录</button>
+      <button class="btn" type="button" id="copy-uid" hidden>复制授权编号</button>
+      <button class="btn" type="button" id="manage" hidden>管理裁判</button>
+      <button class="btn" type="button" id="export" disabled>导出进度</button>
+      <button class="btn" type="button" id="import" hidden>导入进度</button>
+      <button class="btn" type="button" id="legacy" hidden>上传旧浏览器进度</button>
       <input type="file" id="backup" accept=".json,application/json" hidden>
     </div>
   </div>
@@ -149,18 +160,19 @@ dialog input[type="text"] { margin: 12px 0 9px; background: #fff; }
     <div class="metric"><span>已完成比赛</span><strong id="count-results"></strong></div>
     <div class="metric"><span>冠军</span><strong id="champion"></strong></div>
   </div>
-  <p id="save-status" class="save-status" aria-live="polite"></p>
+  <p id="save-status" class="save-status" aria-live="polite">正在连接实时数据库…</p>
+  <p id="access-status" class="hint" aria-live="polite">观众模式 · 只读</p>
   <nav aria-label="赛程工作区" role="tablist">
-    <button type="button" role="tab" id="tab-roster" data-view="roster" aria-controls="panel">填写名单</button>
-    <button type="button" role="tab" id="tab-scores" data-view="scores" aria-controls="panel">录入比分</button>
+    <button type="button" role="tab" id="tab-roster" data-view="roster" aria-controls="panel" hidden>填写名单</button>
+    <button type="button" role="tab" id="tab-scores" data-view="scores" aria-controls="panel" hidden>录入比分</button>
     <button type="button" role="tab" id="tab-bracket" data-view="bracket" aria-controls="panel">查看对阵图</button>
   </nav>
 </div>
 <main class="shell" id="panel" role="tabpanel"></main>
 <dialog id="share-dialog" aria-labelledby="share-heading">
   <form method="dialog">
-    <h2 id="share-heading">分享当前赛程</h2>
-    <p class="hint">收到链接的人可以查看这次分享的名单和比分。赛果更新后，请重新分享。</p>
+    <h2 id="share-heading">分享实时赛程</h2>
+    <p class="hint">观众不需要登录。所有打开此链接的人都会自动看到最新比赛结果。</p>
     <label class="sr-only" for="share-url">分享链接</label>
     <input type="text" id="share-url" readonly>
     <div class="dialog-actions">
@@ -170,6 +182,15 @@ dialog input[type="text"] { margin: 12px 0 9px; background: #fff; }
     </div>
     <p class="hint" id="share-feedback" aria-live="polite"></p>
   </form>
+</dialog>
+<dialog id="admin-dialog" aria-labelledby="admin-heading">
+  <h2 id="admin-heading">裁判权限管理</h2>
+  <p class="hint">请让裁判先登录 Google，再将页面上的授权编号发给你。输入编号后授权；撤销后该账号只能查看。</p>
+  <label for="referee-uid" class="sr-only">裁判授权编号</label>
+  <input id="referee-uid" type="text" maxlength="128" placeholder="粘贴裁判授权编号" autocomplete="off">
+  <div class="dialog-actions"><button type="button" class="btn primary" id="grant-referee">授权裁判</button><button type="button" class="btn" id="close-admin">关闭</button></div>
+  <p class="hint" id="admin-status" role="status"></p>
+  <ul id="referee-list" class="auth-list"></ul>
 </dialog>
 <script>
 "use strict";
@@ -320,48 +341,160 @@ const shareDialog = document.querySelector("#share-dialog");
 const shareField = document.querySelector("#share-url");
 const shareFeedback = document.querySelector("#share-feedback");
 const tabs = document.querySelectorAll("nav button");
-let model = { version: formatVersion, names: [...starterNames], scores: {} };
-let storageWorks = true;
-let activeView = "roster";
+const blankState = () => ({version: formatVersion, names: [...starterNames], scores: {}});
+let model = blankState();
+let activeView = "bracket";
 let scoreFilter = "all";
-const snapshot = new URLSearchParams(location.hash.slice(1)).get("赛程");
-const viewingShared = snapshot !== null;
-
+let legacyState = null;
+try {
+  const cached = localStorage.getItem(storageKey);
+  if (cached) {
+    const old = cleanState(JSON.parse(cached));
+    if (old.names.some(name => name.trim()) || Object.keys(old.scores).length) legacyState = old;
+  }
+  if (!legacyState) {
+    const oldHash = new URLSearchParams(location.hash.slice(1)).get("赛程");
+    if (oldHash) legacyState = unpackSnapshot(oldHash);
+  }
+} catch { /* Original local backup remains untouched. */ }
+let authApi, dbApi, auth, database, stateRef;
+let currentUser = null, owner = false, authorized = false;
+let connected = false, stateReady = false, authReady = false, writing = false;
+let cloudRevision = 0, roleUnsubscribe = null, authEpoch = 0;
+const byId = id => document.getElementById(id);
+const canEdit = () => authorized && connected && stateReady && !writing;
 function setStatus(message, error = false) {
   saveStatus.textContent = message;
   saveStatus.classList.toggle("error", error);
 }
-
-if (viewingShared) {
-  activeView = "bracket";
-  tabs.forEach((tab) => { tab.hidden = tab.dataset.view !== "bracket"; });
-  document.querySelector("#import").hidden = true;
-  document.querySelector("#export").hidden = true;
-  try {
-    model = unpackSnapshot(snapshot);
-    setStatus("你正在查看分享时的赛程");
-  } catch {
-    document.querySelector("#share").hidden = true;
-    setStatus("分享链接无效或不完整，请让发送者重新分享。", true);
-  }
-} else try {
-  const cached = localStorage.getItem(storageKey);
-  if (cached) model = cleanState(JSON.parse(cached));
-  localStorage.setItem(storageKey, JSON.stringify(model));
-  setStatus(cached ? "已恢复本浏览器的进度" : "进度自动保存在此浏览器");
-} catch {
-  storageWorks = false;
-  setStatus("本地进度无法读取或保存，请用「导出进度」备份。", true);
+function connectionStatus() {
+  if (!connected) setStatus("正在连接实时数据库… 断线时不能修改。", stateReady);
+  else if (!stateReady) setStatus("已连接，正在读取赛程…");
+  else if (!writing) setStatus("实时同步已连接 · 所有人自动看到最新结果");
 }
-
-function save() {
+function applyControls() {
+  const editable = canEdit();
+  byId("login").hidden = Boolean(currentUser);
+  byId("login").disabled = !authReady;
+  byId("logout").hidden = !currentUser;
+  byId("copy-uid").hidden = !currentUser || authorized;
+  byId("manage").hidden = !owner;
+  byId("manage").disabled = !connected;
+  byId("import").hidden = !owner;
+  byId("import").disabled = !editable;
+  byId("legacy").hidden = !owner || !legacyState;
+  byId("legacy").disabled = !editable;
+  byId("export").disabled = !stateReady;
+  tabs.forEach(tab => { tab.hidden = !authorized && tab.dataset.view !== "bracket"; });
+  panel.querySelectorAll("[data-slot], [data-match] select, [data-match] button").forEach(el => {
+    if (!editable) el.disabled = true;
+  });
+  byId("access-status").textContent = !currentUser
+    ? "观众模式 · 只读（无需登录）"
+    : (owner ? "赛事负责人" : authorized ? "已授权裁判" : "已登录 · 待负责人授权（复制授权编号发送给负责人）") + " · " + (currentUser.email || "Google 账号");
+}
+function acceptCloud(value) {
+  if (value === null) {
+    model = blankState(); cloudRevision = 0;
+  } else {
+    if (!Number.isSafeInteger(value.revision) || value.revision < 1 || typeof value.payload !== "string") throw Error("云端进度格式无效");
+    model = cleanState(JSON.parse(value.payload)); cloudRevision = value.revision;
+  }
+  stateReady = true;
+}
+function updateFromCloud(value) {
+  const draft = document.activeElement?.matches("[data-slot]") ? document.activeElement : null;
+  const draftSlot = draft ? Number(draft.dataset.slot) : null;
+  const originalName = draft ? model.names[draftSlot] : null;
+  const draftValue = draft?.value;
+  const start = draft?.selectionStart, end = draft?.selectionEnd;
   try {
-    localStorage.setItem(storageKey, JSON.stringify(model));
-    storageWorks = true;
-    setStatus("已保存到此浏览器");
-  } catch {
-    storageWorks = false;
-    setStatus("此浏览器无法自动保存，请先导出进度再关闭。", true);
+    acceptCloud(value);
+    if (!writing) {
+      render();
+      if (draft && authorized && originalName === model.names[draftSlot] && canEdit()) {
+        const restored = panel.querySelector('[data-slot="' + draftSlot + '"]');
+        if (restored) { restored.value = draftValue; restored.focus(); restored.setSelectionRange(start, end); }
+      }
+      connectionStatus();
+      if (draft && originalName !== model.names[draftSlot]) setStatus("该选手刚被其他裁判更新，请核对新名字后再修改。", true);
+    }
+  } catch (error) {
+    stateReady = false; render(); setStatus("云端数据无法读取：" + error.message, true);
+  }
+}
+async function save(nextModel, expectedRevision = cloudRevision) {
+  if (!canEdit()) { render(); setStatus("未连接或无编辑权限，修改未提交。", true); return false; }
+  let payload;
+  try { payload = JSON.stringify(cleanState(nextModel)); }
+  catch (error) { render(); setStatus("未保存：" + error.message, true); return false; }
+  writing = true; applyControls(); setStatus("正在保存到实时数据库…");
+  let success = false;
+  try {
+    const result = await dbApi.runTransaction(stateRef, current => {
+      if ((current?.revision ?? 0) !== expectedRevision) return undefined;
+      return {revision: expectedRevision + 1, payload};
+    }, {applyLocally: false});
+    acceptCloud(result.snapshot.val());
+    success = result.committed;
+    setStatus(success ? "已保存 · 所有观众实时更新" : "其他裁判刚刚修改了赛程，已载入最新版本，请核对后重新提交。", !success);
+  } catch (error) {
+    setStatus("保存失败，未确认写入。请检查连接和授权后重试。", true);
+  } finally { writing = false; render(); }
+  return success;
+}
+async function loadRoles(user) {
+  const epoch = ++authEpoch;
+  roleUnsubscribe?.(); roleUnsubscribe = null;
+  currentUser = user; owner = false; authorized = false; authReady = true;
+  if (!user) { activeView = "bracket"; if (byId("admin-dialog").open) byId("admin-dialog").close(); render(); return; }
+  render();
+  try {
+    await dbApi.get(dbApi.ref(database, "ownerAccess"));
+    if (epoch !== authEpoch) return;
+    owner = true; authorized = true; render(); return;
+  } catch { /* The database denies this read unless the login is the owner. */ }
+  if (epoch !== authEpoch) return;
+  roleUnsubscribe = dbApi.onValue(dbApi.ref(database, "referees/" + user.uid), snap => {
+    if (epoch !== authEpoch) return;
+    authorized = snap.val() === true && user.emailVerified;
+    if (!authorized) activeView = "bracket";
+    render();
+  }, () => { if (epoch === authEpoch) { authorized = false; activeView = "bracket"; render(); } });
+}
+async function connectCloud() {
+  try {
+    const [appApi, authModule, dbModule] = await Promise.all([
+      import("https://www.gstatic.com/firebasejs/13.5.1/firebase-app.js"),
+      import("https://www.gstatic.com/firebasejs/13.5.1/firebase-auth.js"),
+      import("https://www.gstatic.com/firebasejs/13.5.1/firebase-database.js")
+    ]);
+    authApi = authModule; dbApi = dbModule;
+    const app = appApi.initializeApp({
+      apiKey: "AIzaSyAt-LMvfzlwxIiPTi31vXcBJFR8hxWP4vA",
+      authDomain: "wulin-tournament.firebaseapp.com",
+      projectId: "wulin-tournament",
+      storageBucket: "wulin-tournament.firebasestorage.app",
+      messagingSenderId: "1059440704627",
+      appId: "1:1059440704627:web:95a9ceaa64cf530abebe06",
+      databaseURL: "https://wulin-tournament-default-rtdb.asia-southeast1.firebasedatabase.app"
+    });
+    auth = authApi.getAuth(app); database = dbApi.getDatabase(app);
+    stateRef = dbApi.ref(database, "tournament");
+    dbApi.onValue(dbApi.ref(database, ".info/connected"), snap => {
+      connected = snap.val() === true;
+      if (!connected) { applyControls(); connectionStatus(); }
+      else { render(); connectionStatus(); if (currentUser && !authorized) void loadRoles(currentUser); }
+    });
+    dbApi.onValue(stateRef, snap => updateFromCloud(snap.val()), error => {
+      stateReady = false; render(); setStatus("无法连接赛程数据库：" + error.message, true);
+    });
+    authApi.onAuthStateChanged(auth, user => void loadRoles(user), () => {
+      authReady = false; render(); setStatus("身份验证失败，请重新打开网页。", true);
+    });
+  } catch (error) {
+    setStatus("实时服务无法加载，请检查网络后刷新网页。", true);
+    console.error(error);
   }
 }
 
@@ -392,7 +525,7 @@ function renderRoster() {
   panel.innerHTML = `
     <div class="section-head"><div>
       <h2>首轮对阵名单</h2>
-      <p class="hint">直接填写黄色输入框。已有赛程可从右上角导入进度。</p>
+      <p class="hint">填写后点击其他位置或按回车，即可同步至所有观众。</p>
     </div></div>
     <p id="roster-warning" aria-live="polite" hidden></p>
     <div class="roster">${rounds[0].matches.map((match) => `
@@ -507,12 +640,13 @@ function render() {
   if (activeView === "scores") renderScores(result);
   if (activeView === "bracket") renderBracket(result);
   summary(result);
+  applyControls();
 }
 
 tabs.forEach((tab, index) => {
-  tab.addEventListener("click", () => { activeView = tab.dataset.view; render(); });
+  tab.addEventListener("click", () => { if (authorized || tab.dataset.view === "bracket") { activeView = tab.dataset.view; render(); } });
   tab.addEventListener("keydown", (event) => {
-    if (viewingShared) return;
+    if (!authorized) return;
     const next = {
       ArrowLeft: (index + tabs.length - 1) % tabs.length,
       ArrowRight: (index + 1) % tabs.length, Home: 0, End: tabs.length - 1,
@@ -529,7 +663,8 @@ function invalidate(before, after, except) {
   return Object.keys(before.scores).filter((id) => id !== except && !result[id].score);
 }
 
-function scoreChange(id, record) {
+async function scoreChange(id, record) {
+  if (!canEdit()) return;
   const updated = { ...model, scores: { ...model.scores } };
   if (record) updated.scores[id] = record;
   else delete updated.scores[id];
@@ -539,16 +674,15 @@ function scoreChange(id, record) {
     : record ? "" : `要清空 ${id} 的比分吗？`;
   if (message && !window.confirm(message)) return;
   invalid.forEach((matchId) => { delete updated.scores[matchId]; });
-  model = updated;
-  save();
-  render();
+  await save(updated);
   panel.querySelector(`[data-match="${id}"]`)?.scrollIntoView({ block: "nearest" });
 }
 
-panel.addEventListener("input", (event) => {
+panel.addEventListener("change", async (event) => {
   const { target } = event;
-  if (!target.matches("[data-slot]")) return;
+  if (!target.matches("[data-slot]") || !canEdit()) return;
   const slot = Number(target.dataset.slot);
+  if (target.value === model.names[slot]) return;
   const names = [...model.names];
   names[slot] = target.value;
   const updated = { ...model, names };
@@ -557,12 +691,10 @@ panel.addEventListener("input", (event) => {
     setStatus("此名字已用于已完成比赛。请先清空相关比分，再留空或改为同组另一位选手的名字。", true);
     return;
   }
-  model = updated;
-  save();
-  summary(advance(model));
-  rosterWarning();
+  await save(updated);
 });
 
+panel.addEventListener("keydown", event => { if (event.key === "Enter" && event.target.matches("[data-slot]")) { event.preventDefault(); event.target.blur(); } });
 panel.addEventListener("change", (event) => {
   if (event.target.id !== "filter") return;
   scoreFilter = event.target.value;
@@ -576,7 +708,7 @@ panel.addEventListener("submit", (event) => {
   event.preventDefault();
   const id = form.dataset.match;
   const row = advance(model)[id];
-  if (!row.ready) return;
+  if (!row.ready || !canEdit()) return;
   const raw = [form.elements.scoreA.value, form.elements.scoreB.value];
   const values = raw.map(Number);
   const msg = form.querySelector(".match-message");
@@ -605,21 +737,19 @@ document.querySelector("#export").addEventListener("click", () => {
   download.click();
   download.remove();
   window.setTimeout(() => URL.revokeObjectURL(url), 5000);
-  setStatus(storageWorks ? "已准备导出进度备份" : "已准备导出。请保留下载的备份。");
+  setStatus("已准备导出进度备份");
 });
 
-document.querySelector("#import").addEventListener("click", () => backupInput.click());
+document.querySelector("#import").addEventListener("click", () => { if (owner && canEdit()) backupInput.click(); });
 backupInput.addEventListener("change", async () => {
   const file = backupInput.files[0];
-  if (!file) return;
+  if (!file || !owner || !canEdit()) return;
+  const expectedRevision = cloudRevision;
   try {
     if (file.size > 1_000_000) throw new Error("备份文件太大");
     const incoming = cleanState(JSON.parse(await file.text()));
-    if (!window.confirm("导入备份会替换本页的名单和比分。要继续吗？")) return;
-    model = incoming;
-    save();
-    render();
-    setStatus(storageWorks ? "已导入并保存备份" : "已导入备份。关闭页面前请再次导出。");
+    if (!window.confirm("导入备份会替换实时数据库中的名单和比分，所有观众都会看见。要继续吗？")) return;
+    if (owner && await save(incoming, expectedRevision)) setStatus("已导入并同步备份");
   } catch (error) {
     setStatus(`导入失败：${error instanceof SyntaxError ? "请选择导出的 JSON 备份。" : error.message}`, true);
   } finally {
@@ -633,7 +763,7 @@ phoneShare.hidden = typeof navigator.share !== "function";
 document.querySelector("#share").addEventListener("click", () => {
   const url = new URL(location.href);
   url.search = "";
-  url.hash = new URLSearchParams({ 赛程: packSnapshot(model) });
+  url.hash = "";
   shareField.value = url.href;
   shareFeedback.textContent = "";
   shareDialog.showModal();
@@ -658,7 +788,80 @@ phoneShare.addEventListener("click", async () => {
   }
 });
 
+byId("login").addEventListener("click", async () => {
+  if (!authReady || !auth) return;
+  byId("login").disabled = true;
+  try {
+    const provider = new authApi.GoogleAuthProvider();
+    provider.setCustomParameters({prompt:"select_account"});
+    await authApi.signInWithPopup(auth, provider);
+  } catch (error) {
+    if (error.code !== "auth/popup-closed-by-user") setStatus("Google 登录失败，请使用 Chrome / Safari 打开网页并重试。" + (error.code ? "（" + error.code + "）" : ""), true);
+  } finally { applyControls(); }
+});
+byId("logout").addEventListener("click", async () => {
+  try { await authApi.signOut(auth); setStatus("已退出裁判账号 · 观众模式"); }
+  catch { setStatus("退出失败，请重试。", true); }
+});
+byId("copy-uid").addEventListener("click", async () => {
+  if (!currentUser) return;
+  try { await navigator.clipboard.writeText(currentUser.uid); setStatus("授权编号已复制，请发给赛事负责人。"); }
+  catch { window.prompt("请复制以下授权编号：", currentUser.uid); }
+});
+byId("legacy").addEventListener("click", async () => {
+  if (!owner || !canEdit() || !legacyState) return;
+  if (!window.confirm("上传旧进度会替换云端赛程，所有观众会看到新名单和比分。确认上传？")) return;
+  if (await save(legacyState)) { legacyState = null; applyControls(); setStatus("旧进度已成功上传并实时同步"); }
+});
+const adminDialog = byId("admin-dialog");
+const adminStatus = byId("admin-status");
+function validUid(uid) { return /^[A-Za-z0-9_-]{10,128}$/.test(uid); }
+let managing = false;
+async function refreshReferees() {
+  if (!owner) return;
+  const list = byId("referee-list");
+  list.replaceChildren();
+  try {
+    const snap = await dbApi.get(dbApi.ref(database, "referees"));
+    if (!owner || !adminDialog.open) return;
+    const keys = Object.keys(snap.val() || {}).filter(validUid).sort();
+    if (!keys.length) { const li = document.createElement("li"); li.textContent = "暂无其他已授权裁判。"; list.append(li); }
+    for (const uid of keys) {
+      const li = document.createElement("li");
+      const code = document.createElement("code"); code.textContent = uid;
+      const button = document.createElement("button"); button.type = "button"; button.className = "btn"; button.textContent = "撤销";
+      button.addEventListener("click", async () => {
+        if (!owner || !connected || managing || !window.confirm("撤销此编号的编辑权限？")) return;
+        managing = true; button.disabled = true;
+        try { await dbApi.remove(dbApi.ref(database, "referees/" + uid)); adminStatus.textContent = "已撤销裁判权限。"; await refreshReferees(); }
+        catch { adminStatus.textContent = "撤销失败，请重试。"; button.disabled = false; }
+        finally { managing = false; }
+      });
+      li.append(code, button); list.append(li);
+    }
+  } catch { adminStatus.textContent = "无法读取裁判列表，请检查权限或网络。"; }
+}
+byId("manage").addEventListener("click", () => {
+  if (!owner || !connected) return;
+  adminStatus.textContent = ""; byId("referee-uid").value = ""; adminDialog.showModal(); void refreshReferees();
+});
+byId("close-admin").addEventListener("click", () => adminDialog.close());
+byId("grant-referee").addEventListener("click", async () => {
+  if (!owner || !connected || managing) return;
+  const uid = byId("referee-uid").value.trim();
+  if (!validUid(uid)) { adminStatus.textContent = "请粘贴裁判登录后复制的完整授权编号。"; return; }
+  if (uid === currentUser.uid) { adminStatus.textContent = "你已经是赛事负责人，无需授权。"; return; }
+  if (!window.confirm("授予这个账号修改名单、比分及晋级数据的权限？请确认编号来自你指定的裁判。")) return;
+  managing = true; byId("grant-referee").disabled = true;
+  try {
+    await dbApi.set(dbApi.ref(database, "referees/" + uid), true);
+    byId("referee-uid").value = ""; adminStatus.textContent = "已授权。该裁判可以实时编辑。"; await refreshReferees();
+  } catch { adminStatus.textContent = "授权失败，请检查网络和权限。"; }
+  finally { managing = false; byId("grant-referee").disabled = false; }
+});
+
 render();
+void connectCloud();
 </script>
 </body>
 </html>
